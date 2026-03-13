@@ -19,6 +19,48 @@ SCRIPT_DIR = (
     else os.path.dirname(os.path.abspath(__file__))
 )
 
+APP_DATA_NAME = "SWUST移动校园网登录"
+
+_data_dir_cache: Optional[str] = None
+
+
+def get_data_dir() -> str:
+    """获取数据目录（配置、日志、浏览器数据等）。
+
+    优先级:
+    1. --data-dir 命令行参数
+    2. exe 同目录存在 config.json（便携模式）
+    3. %LOCALAPPDATA%/SWUST移动校园网登录（默认）
+    """
+    global _data_dir_cache
+    if _data_dir_cache is not None:
+        return _data_dir_cache
+
+    # 1. 命令行参数 --data-dir
+    for i, arg in enumerate(sys.argv):
+        if arg == "--data-dir" and i + 1 < len(sys.argv):
+            _data_dir_cache = os.path.abspath(sys.argv[i + 1])
+            os.makedirs(_data_dir_cache, exist_ok=True)
+            return _data_dir_cache
+
+    # 2. 便携模式: exe 同目录有 config.json
+    portable_config = os.path.join(SCRIPT_DIR, "config.json")
+    if os.path.exists(portable_config):
+        _data_dir_cache = SCRIPT_DIR
+        return _data_dir_cache
+
+    # 3. 默认: %LOCALAPPDATA%/SWUST移动校园网登录
+    _data_dir_cache = os.path.join(os.environ.get("LOCALAPPDATA", SCRIPT_DIR), APP_DATA_NAME)
+    os.makedirs(_data_dir_cache, exist_ok=True)
+    return _data_dir_cache
+
+
+def set_data_dir(path: str) -> None:
+    """手动设置数据目录（用于 GUI 更改目录时）。"""
+    global _data_dir_cache
+    _data_dir_cache = os.path.abspath(path)
+    os.makedirs(_data_dir_cache, exist_ok=True)
+
 DEFAULT_CONFIG = {
     "portal_url": "http://218.200.239.185:8888/portalserver/scunioncmccgxsd29.jsp?wlanuserip=&wlanacname=",
     "username": "",
@@ -71,8 +113,12 @@ VIRTUAL_ADAPTER_KEYWORDS = (
 
 
 def load_config() -> dict:
-    config_path = os.path.join(SCRIPT_DIR, "config.json")
-    template_path = os.path.join(SCRIPT_DIR, "config.template.json")
+    config_path = os.path.join(get_data_dir(), "config.json")
+    template_path = os.path.join(get_data_dir(), "config.template.json")
+    # 也检查 exe 同目录的模板（从打包目录复制）
+    script_template = os.path.join(SCRIPT_DIR, "config.template.json")
+    if not os.path.exists(template_path) and os.path.exists(script_template):
+        shutil.copy2(script_template, template_path)
 
     if not os.path.exists(config_path) and os.path.exists(template_path):
         shutil.copy2(template_path, config_path)
@@ -91,7 +137,7 @@ def load_config() -> dict:
 
 
 def save_config(config: dict) -> None:
-    config_path = os.path.join(SCRIPT_DIR, "config.json")
+    config_path = os.path.join(get_data_dir(), "config.json")
     with open(config_path, "w", encoding="utf-8") as file:
         json.dump(config, file, indent=4, ensure_ascii=False)
 
@@ -107,7 +153,7 @@ def setup_logging(log_filename: str) -> logging.Logger:
         datefmt="%Y-%m-%d %H:%M:%S",
     )
 
-    log_path = os.path.join(SCRIPT_DIR, log_filename)
+    log_path = os.path.join(get_data_dir(), log_filename)
     file_handler = logging.FileHandler(log_path, encoding="utf-8")
     file_handler.setFormatter(formatter)
     logger.addHandler(file_handler)
@@ -547,7 +593,7 @@ def do_login_playwright(config: dict, logger: logging.Logger) -> bool:
     login_url = build_login_url(wlanuserip)
     logger.info("打开认证页面: %s", login_url)
 
-    user_data_dir = os.path.join(SCRIPT_DIR, "chrome_profile")
+    user_data_dir = os.path.join(get_data_dir(), "chrome_profile")
     os.makedirs(user_data_dir, exist_ok=True)
 
     with sync_playwright() as playwright_api:
@@ -604,7 +650,7 @@ def do_login_playwright(config: dict, logger: logging.Logger) -> bool:
         except Exception as exc:
             logger.error("登录流程异常: %s", exc)
             try:
-                screenshot_path = os.path.join(SCRIPT_DIR, "debug_screenshot_playwright.png")
+                screenshot_path = os.path.join(get_data_dir(), "debug_screenshot_playwright.png")
                 page.screenshot(path=screenshot_path)
                 logger.info("已保存故障截图: %s", screenshot_path)
             except Exception:

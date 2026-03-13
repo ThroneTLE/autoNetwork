@@ -5,9 +5,17 @@ import threading
 import time
 import tkinter as tk
 import winreg
-from tkinter import messagebox, scrolledtext, ttk
+from tkinter import filedialog, messagebox, scrolledtext, ttk
 
-from auto_login import DEFAULT_CONFIG, do_login_playwright, is_online, load_config, save_config
+from auto_login import (
+    DEFAULT_CONFIG,
+    do_login_playwright,
+    get_data_dir,
+    is_online,
+    load_config,
+    save_config,
+    set_data_dir,
+)
 
 SCRIPT_DIR = (
     os.path.dirname(sys.executable)
@@ -334,6 +342,40 @@ class AutoLoginApp:
             style="App.TCheckbutton",
         ).grid(row=2, column=0, sticky="w", pady=4)
 
+        # 数据目录显示
+        dir_frame = ttk.Frame(settings_card, style="Panel.TFrame")
+        dir_frame.grid(row=3, column=0, sticky="ew", pady=(12, 0))
+        dir_frame.columnconfigure(0, weight=1)
+
+        ttk.Label(dir_frame, text="数据存储目录", style="Body.TLabel").grid(
+            row=0, column=0, sticky="w"
+        )
+        self.data_dir_label = tk.Label(
+            dir_frame,
+            text=get_data_dir(),
+            bg=COLORS["panel"],
+            fg=COLORS["muted"],
+            font=("Microsoft YaHei UI", 8),
+            anchor="w",
+            wraplength=220,
+        )
+        self.data_dir_label.grid(row=1, column=0, sticky="ew", pady=(2, 4))
+
+        dir_btn_frame = ttk.Frame(dir_frame, style="Panel.TFrame")
+        dir_btn_frame.grid(row=2, column=0, sticky="ew")
+        dir_btn_frame.columnconfigure(0, weight=1)
+        dir_btn_frame.columnconfigure(1, weight=1)
+
+        ttk.Button(
+            dir_btn_frame, text="更改目录", style="Ghost.TButton",
+            command=self.change_data_dir
+        ).grid(row=0, column=0, sticky="ew", padx=(0, 4))
+
+        ttk.Button(
+            dir_btn_frame, text="打开目录", style="Ghost.TButton",
+            command=lambda: os.startfile(get_data_dir())
+        ).grid(row=0, column=1, sticky="ew", padx=(4, 0))
+
         summary_card = tk.Frame(
             right_panel,
             bg=COLORS["panel_alt"],
@@ -379,7 +421,7 @@ class AutoLoginApp:
         self.logger.addHandler(ui_handler)
 
         file_handler = logging.FileHandler(
-            os.path.join(SCRIPT_DIR, "auto_login.log"), encoding="utf-8"
+            os.path.join(get_data_dir(), "auto_login.log"), encoding="utf-8"
         )
         file_handler.setFormatter(formatter)
         self.logger.addHandler(file_handler)
@@ -404,7 +446,8 @@ class AutoLoginApp:
             f"浏览器通道: {self.config.get('browser_channel', DEFAULT_CONFIG['browser_channel'])}\n"
             f"网卡关键字: {self.config.get('interface_hint') or '自动'}\n"
             f"无头模式: {'开启' if self.config.get('headless', True) else '关闭'}\n"
-            f"断网重连: {'开启' if self.config.get('auto_reconnect') else '关闭'}"
+            f"断网重连: {'开启' if self.config.get('auto_reconnect') else '关闭'}\n"
+            f"数据目录: {get_data_dir()}"
         )
         self.summary_label.config(text=summary)
 
@@ -434,6 +477,41 @@ class AutoLoginApp:
             self.logger.info("配置已保存。")
             messagebox.showinfo("成功", "配置已保存。")
         return True
+
+    def change_data_dir(self):
+        """让用户选择新的数据存储目录，迁移现有数据。"""
+        old_dir = get_data_dir()
+        new_dir = filedialog.askdirectory(
+            title="选择数据存储目录",
+            initialdir=old_dir,
+        )
+        if not new_dir or os.path.normcase(os.path.normpath(new_dir)) == os.path.normcase(os.path.normpath(old_dir)):
+            return
+
+        # 迁移已有数据文件
+        files_to_migrate = ["config.json", "config.template.json", "auto_login.log"]
+        for fname in files_to_migrate:
+            src = os.path.join(old_dir, fname)
+            dst = os.path.join(new_dir, fname)
+            if os.path.exists(src) and not os.path.exists(dst):
+                try:
+                    import shutil
+                    shutil.copy2(src, dst)
+                except Exception:
+                    pass
+
+        set_data_dir(new_dir)
+        self.data_dir_label.config(text=new_dir)
+        self.refresh_summary()
+
+        # 如果开机自启已开启，更新注册表命令中的 --data-dir
+        if self.auto_start_var.get():
+            self.toggle_auto_start()  # 重新写入带新路径的命令
+            self.auto_start_var.set(True)
+            self.toggle_auto_start()
+
+        self.logger.info("数据目录已更改为: %s", new_dir)
+        messagebox.showinfo("成功", f"数据目录已更改为:\n{new_dir}\n\n建议重启程序以确保所有组件使用新目录。")
 
     def check_network_status(self):
         def worker():
@@ -511,8 +589,17 @@ class AutoLoginApp:
     def toggle_auto_start(self):
         if getattr(sys, "frozen", False):
             command = f'"{sys.executable}" --silent'
+            # 如果数据目录不是 exe 同目录，传递 --data-dir 参数
+            data_dir = get_data_dir()
+            exe_dir = os.path.dirname(sys.executable)
+            if os.path.normcase(os.path.normpath(data_dir)) != os.path.normcase(os.path.normpath(exe_dir)):
+                command += f' --data-dir "{data_dir}"'
         else:
             command = f'"{sys.executable}" "{os.path.abspath(__file__)}" --silent'
+            data_dir = get_data_dir()
+            script_dir_local = os.path.dirname(os.path.abspath(__file__))
+            if os.path.normcase(os.path.normpath(data_dir)) != os.path.normcase(os.path.normpath(script_dir_local)):
+                command += f' --data-dir "{data_dir}"'
 
         try:
             key = winreg.OpenKey(winreg.HKEY_CURRENT_USER, REG_PATH, 0, winreg.KEY_SET_VALUE)
