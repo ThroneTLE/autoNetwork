@@ -6,8 +6,14 @@ chrome_profile/
 
 # PyInstaller 打包产物
 build/
+build_slim/
+build_installer/
 dist/
+release/
+release_installer/
+release_installer_payload/
 *.spec
+debug_screenshot.png
 
 # Python
 __pycache__/

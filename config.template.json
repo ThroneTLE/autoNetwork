@@ -11,5 +11,8 @@
     "auto_reconnect": false,
     "browser_channel": "msedge",
     "interface_hint": "",
-    "ignore_virtual_adapters": true
+    "ignore_virtual_adapters": true,
+    "preferred_wlanuserip_prefixes": ["1", "2"],
+    "strict_preferred_wlanuserip": false,
+    "forbidden_wlanuserip_prefixes": ["192.168.", "169.254."]
 }

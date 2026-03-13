@@ -33,6 +33,9 @@ DEFAULT_CONFIG = {
     "browser_channel": "msedge",
     "interface_hint": "",
     "ignore_virtual_adapters": True,
+    "preferred_wlanuserip_prefixes": ["1", "2"],
+    "strict_preferred_wlanuserip": False,
+    "forbidden_wlanuserip_prefixes": ["192.168.", "169.254."],
 }
 
 SUCCESS_KEYWORDS = ("认证成功", "登录成功", "success", "online", "welcome", "注销")
@@ -166,6 +169,19 @@ def _is_private_ipv4(value: str) -> bool:
     return False
 
 
+def _is_valid_ipv4(value: str) -> bool:
+    if not value or "." not in value:
+        return False
+    parts = value.split(".")
+    if len(parts) != 4:
+        return False
+    try:
+        nums = [int(p) for p in parts]
+    except ValueError:
+        return False
+    return all(0 <= n <= 255 for n in nums)
+
+
 def _is_cgnat_ipv4(value: str) -> bool:
     parts = value.split(".")
     if len(parts) != 4:
@@ -175,6 +191,24 @@ def _is_cgnat_ipv4(value: str) -> bool:
     except ValueError:
         return False
     return nums[0] == 100 and 64 <= nums[1] <= 127
+
+
+def _is_preferred_wlanuserip(ip: str, config: dict) -> bool:
+    if not _is_valid_ipv4(ip):
+        return False
+    prefixes = config.get("preferred_wlanuserip_prefixes", [])
+    if not prefixes:
+        return True
+    return any(ip.startswith(str(prefix)) for prefix in prefixes)
+
+
+def _is_forbidden_wlanuserip(ip: str, config: dict) -> bool:
+    if not _is_valid_ipv4(ip):
+        return True
+    forbidden_prefixes = config.get("forbidden_wlanuserip_prefixes", [])
+    if not forbidden_prefixes:
+        return False
+    return any(ip.startswith(str(prefix)) for prefix in forbidden_prefixes)
 
 
 def _is_virtual_adapter_name(name: str) -> bool:
@@ -256,9 +290,58 @@ def _pick_adapter_ip(candidates, config: dict, logger: logging.Logger) -> str:
         if non_virtual:
             filtered = non_virtual
 
+    preferred = [(name, ip) for name, ip in filtered if _is_preferred_wlanuserip(ip, config)]
+    if preferred:
+        preferred_cgnat = [(name, ip) for name, ip in preferred if _is_cgnat_ipv4(ip)]
+        picked_name, picked_ip = preferred_cgnat[0] if preferred_cgnat else preferred[0]
+        logger.info("按前缀策略选择网卡地址: %s -> %s", picked_name, picked_ip)
+        return picked_ip
+
     cgnat_first = [(name, ip) for name, ip in filtered if _is_cgnat_ipv4(ip)]
     picked_name, picked_ip = cgnat_first[0] if cgnat_first else filtered[0]
     logger.info("自动选择网卡地址: %s -> %s", picked_name, picked_ip)
+    return picked_ip
+
+
+def _pick_adapter_ip_v2(candidates, config: dict, logger: logging.Logger) -> str:
+    if not candidates:
+        return ""
+
+    hint = str(config.get("interface_hint", "")).strip().lower()
+    if hint:
+        hinted = [(name, ip) for name, ip in candidates if hint in name.lower()]
+        hinted = [(name, ip) for name, ip in hinted if not _is_forbidden_wlanuserip(ip, config)]
+        if hinted:
+            hinted_cgnat = [(name, ip) for name, ip in hinted if _is_cgnat_ipv4(ip)]
+            picked_name, picked_ip = hinted_cgnat[0] if hinted_cgnat else hinted[0]
+            logger.info("Adapter by hint: %s -> %s", picked_name, picked_ip)
+            return picked_ip
+
+    ignore_virtual = bool(config.get("ignore_virtual_adapters", True))
+    filtered = candidates
+    if ignore_virtual:
+        non_virtual = [(name, ip) for name, ip in candidates if not _is_virtual_adapter_name(name)]
+        if non_virtual:
+            filtered = non_virtual
+
+    filtered = [(name, ip) for name, ip in filtered if not _is_forbidden_wlanuserip(ip, config)]
+    if not filtered:
+        return ""
+
+    preferred = [(name, ip) for name, ip in filtered if _is_preferred_wlanuserip(ip, config)]
+    if preferred:
+        preferred_cgnat = [(name, ip) for name, ip in preferred if _is_cgnat_ipv4(ip)]
+        picked_name, picked_ip = preferred_cgnat[0] if preferred_cgnat else preferred[0]
+        logger.info("Adapter by prefix policy: %s -> %s", picked_name, picked_ip)
+        return picked_ip
+
+    if config.get("preferred_wlanuserip_prefixes"):
+        logger.warning("No adapter IP matched preferred_wlanuserip_prefixes; skip private fallback.")
+        return ""
+
+    cgnat_first = [(name, ip) for name, ip in filtered if _is_cgnat_ipv4(ip)]
+    picked_name, picked_ip = cgnat_first[0] if cgnat_first else filtered[0]
+    logger.info("Adapter fallback selected: %s -> %s", picked_name, picked_ip)
     return picked_ip
 
 
@@ -290,7 +373,7 @@ def _extract_wlanuserip_from_redirect_probe(url: str, timeout: float = 2.0) -> s
     if marker in text:
         tail = text.split(marker, 1)[1]
         candidate = tail.split("&", 1)[0].split('"', 1)[0].split("'", 1)[0].strip()
-        if _is_private_ipv4(candidate):
+        if _is_valid_ipv4(candidate):
             return candidate
     return ""
 
@@ -298,27 +381,42 @@ def _extract_wlanuserip_from_redirect_probe(url: str, timeout: float = 2.0) -> s
 def extract_wlanuserip(config: dict, logger: logging.Logger) -> str:
     local_candidates = _collect_ipconfig_candidates()
     local_ips = {ip for _, ip in local_candidates}
+    strict_prefix = bool(config.get("strict_preferred_wlanuserip", True))
 
     config_wlan_ip = config.get("wlanuserip", "").strip()
-    if _is_private_ipv4(config_wlan_ip):
+    if _is_valid_ipv4(config_wlan_ip) and not _is_forbidden_wlanuserip(config_wlan_ip, config):
+        if strict_prefix and not _is_preferred_wlanuserip(config_wlan_ip, config):
+            logger.warning(
+                "配置中的 wlanuserip=%s 不符合前缀策略，已跳过。",
+                config_wlan_ip,
+            )
+        elif not strict_prefix and not _is_preferred_wlanuserip(config_wlan_ip, config):
+            logger.warning(
+                "配置中的 wlanuserip=%s 不符合优先前缀，但仍可作为兜底。",
+                config_wlan_ip,
+            )
         if local_ips and config_wlan_ip not in local_ips:
             logger.warning(
                 "配置中的 wlanuserip=%s 不在当前活动网卡地址中，可能是旧 WiFi/有线残留，已跳过。",
                 config_wlan_ip,
             )
-        else:
+        elif (not strict_prefix) or _is_preferred_wlanuserip(config_wlan_ip, config):
             logger.info("使用配置中的 wlanuserip: %s", config_wlan_ip)
             return config_wlan_ip
 
     portal_url = config.get("portal_url", "")
     portal_wlan_ip = extract_wlanuserip_from_url(portal_url)
-    if _is_private_ipv4(portal_wlan_ip):
+    if _is_valid_ipv4(portal_wlan_ip) and not _is_forbidden_wlanuserip(portal_wlan_ip, config):
+        if strict_prefix and not _is_preferred_wlanuserip(portal_wlan_ip, config):
+            logger.warning("portal_url 中 wlanuserip=%s 不符合前缀策略，已跳过。", portal_wlan_ip)
+        elif not strict_prefix and not _is_preferred_wlanuserip(portal_wlan_ip, config):
+            logger.warning("portal_url 中 wlanuserip=%s 不符合优先前缀，但仍可兜底。", portal_wlan_ip)
         if local_ips and portal_wlan_ip not in local_ips:
             logger.warning(
                 "portal_url 中 wlanuserip=%s 不在当前活动网卡地址中，已跳过。",
                 portal_wlan_ip,
             )
-        else:
+        elif (not strict_prefix) or _is_preferred_wlanuserip(portal_wlan_ip, config):
             logger.info("从 portal_url 提取 wlanuserip: %s", portal_wlan_ip)
             return portal_wlan_ip
 
@@ -331,11 +429,13 @@ def extract_wlanuserip(config: dict, logger: logging.Logger) -> str:
     logger.info("尝试通过网关重定向自动提取 wlanuserip ...")
     for probe_url in probe_urls:
         wlanuserip = _extract_wlanuserip_from_redirect_probe(probe_url)
-        if _is_private_ipv4(wlanuserip):
+        if _is_valid_ipv4(wlanuserip) and not _is_forbidden_wlanuserip(wlanuserip, config) and (
+            _is_preferred_wlanuserip(wlanuserip, config) or not strict_prefix
+        ):
             logger.info("从重定向探测提取 wlanuserip: %s (via %s)", wlanuserip, probe_url)
             return wlanuserip
 
-    picked_ip = _pick_adapter_ip(local_candidates, config, logger)
+    picked_ip = _pick_adapter_ip_v2(local_candidates, config, logger)
     if picked_ip:
         logger.warning("重定向探测失败，回退到网卡选择结果: %s", picked_ip)
         return picked_ip

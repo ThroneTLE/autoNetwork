@@ -20,6 +20,14 @@ python build.py
 
 新的瘦身构建产物会输出到 `release/校园网自动登录/`，避免被旧的 `dist/` 目录污染。
 
+## 安装包
+
+```powershell
+python build_installer.py
+```
+
+会生成 `release_installer/SWUST移动校园网登录安装包.exe`。安装时可选择安装目录，程序会在系统“应用和功能”注册卸载入口，并生成 `uninstall.cmd`。
+
 ## 瘦身结论
 
 工程体积大，主要不是源码，而是这些目录：
