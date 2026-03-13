@@ -3,6 +3,7 @@ config.json
 auto_login.log
 debug_screenshot_playwright.png
 chrome_profile/
+index.html
 
 # PyInstaller 打包产物
 build/
