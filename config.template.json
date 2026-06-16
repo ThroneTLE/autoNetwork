@@ -9,7 +9,7 @@
     "log_file": "auto_login.log",
     "headless": true,
     "auto_reconnect": false,
-    "browser_channel": "msedge",
+    "browser_channel": "",
     "interface_hint": "",
     "ignore_virtual_adapters": true,
     "preferred_wlanuserip_prefixes": ["1", "2"],

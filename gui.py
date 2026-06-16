@@ -1,11 +1,17 @@
 import logging
 import os
+import shutil
+import subprocess
 import sys
 import threading
 import time
 import tkinter as tk
-import winreg
 from tkinter import filedialog, messagebox, scrolledtext, ttk
+
+if sys.platform == "win32":
+    import winreg
+else:
+    winreg = None
 
 from auto_login import (
     DEFAULT_CONFIG,
@@ -25,6 +31,7 @@ SCRIPT_DIR = (
 
 REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
 APP_NAME = "CampusNetworkAutoLogin"
+LINUX_SERVICE_NAME = "campus-net-auto-login.service"
 
 COLORS = {
     "bg": "#f4efe6",
@@ -373,7 +380,7 @@ class AutoLoginApp:
 
         ttk.Button(
             dir_btn_frame, text="打开目录", style="Ghost.TButton",
-            command=lambda: os.startfile(get_data_dir())
+            command=self.open_data_dir
         ).grid(row=0, column=1, sticky="ew", padx=(4, 0))
 
         summary_card = tk.Frame(
@@ -504,7 +511,7 @@ class AutoLoginApp:
         self.data_dir_label.config(text=new_dir)
         self.refresh_summary()
 
-        # 如果开机自启已开启，更新注册表命令中的 --data-dir
+        # 如果开机自启已开启，更新自启动命令中的 --data-dir
         if self.auto_start_var.get():
             self.toggle_auto_start()  # 重新写入带新路径的命令
             self.auto_start_var.set(True)
@@ -522,6 +529,22 @@ class AutoLoginApp:
                 self.set_status("需要重新认证", COLORS["danger"], "#fbebe7")
 
         threading.Thread(target=worker, daemon=True).start()
+
+    def open_data_dir(self):
+        data_dir = get_data_dir()
+        try:
+            if sys.platform == "win32":
+                os.startfile(data_dir)
+            elif sys.platform == "darwin":
+                subprocess.Popen(["open", data_dir])
+            else:
+                opener = shutil.which("xdg-open")
+                if not opener:
+                    raise RuntimeError("未找到 xdg-open")
+                subprocess.Popen([opener, data_dir])
+        except Exception as exc:
+            self.logger.error("打开数据目录失败: %s", exc)
+            messagebox.showerror("错误", f"打开数据目录失败: {exc}")
 
     def manual_login(self, force: bool = False):
         if self.is_logging_in:
@@ -578,6 +601,9 @@ class AutoLoginApp:
         threading.Thread(target=worker, daemon=True).start()
 
     def check_auto_start(self) -> bool:
+        if sys.platform != "win32":
+            return self.check_linux_auto_start()
+
         try:
             key = winreg.OpenKey(winreg.HKEY_CURRENT_USER, REG_PATH, 0, winreg.KEY_READ)
             winreg.QueryValueEx(key, APP_NAME)
@@ -587,6 +613,10 @@ class AutoLoginApp:
             return False
 
     def toggle_auto_start(self):
+        if sys.platform != "win32":
+            self.toggle_linux_auto_start()
+            return
+
         if getattr(sys, "frozen", False):
             command = f'"{sys.executable}" --silent'
             # 如果数据目录不是 exe 同目录，传递 --data-dir 参数
@@ -616,6 +646,69 @@ class AutoLoginApp:
         except Exception as exc:
             self.logger.error("设置开机自启动失败: %s", exc)
             messagebox.showerror("错误", f"设置开机自启动失败: {exc}")
+            self.auto_start_var.set(not self.auto_start_var.get())
+
+    def check_linux_auto_start(self) -> bool:
+        systemctl = shutil.which("systemctl")
+        if not systemctl:
+            return False
+        try:
+            for unit_name in (LINUX_SERVICE_NAME, LINUX_SERVICE_NAME.replace(".service", ".timer")):
+                result = subprocess.run(
+                    [systemctl, "--user", "is-enabled", unit_name],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if result.returncode == 0:
+                    return True
+            return False
+        except Exception:
+            return False
+
+    def toggle_linux_auto_start(self):
+        systemctl = shutil.which("systemctl")
+        if not systemctl:
+            messagebox.showerror("错误", "未找到 systemctl，无法设置 Linux 开机自启动。")
+            self.auto_start_var.set(not self.auto_start_var.get())
+            return
+
+        enabled = self.auto_start_var.get()
+        try:
+            units = (LINUX_SERVICE_NAME, LINUX_SERVICE_NAME.replace(".service", ".timer"))
+            for unit_name in units:
+                command = [systemctl, "--user", "enable", unit_name]
+                if not enabled:
+                    command = [systemctl, "--user", "disable", "--now", unit_name]
+                result = subprocess.run(
+                    command,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if result.returncode != 0:
+                    detail = (result.stderr or result.stdout or "").strip()
+                    raise RuntimeError(detail or " ".join(command))
+
+            if enabled:
+                subprocess.run(
+                    [systemctl, "--user", "start", LINUX_SERVICE_NAME.replace(".service", ".timer")],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+            self.logger.info(
+                "已%s Linux 开机自启动。",
+                "启用" if enabled else "关闭",
+            )
+        except Exception as exc:
+            self.logger.error("设置 Linux 开机自启动失败: %s", exc)
+            messagebox.showerror(
+                "错误",
+                "设置 Linux 开机自启动失败。\n\n"
+                "请先运行 install_ubuntu.sh 安装 systemd 用户服务。\n\n"
+                f"详情: {exc}",
+            )
             self.auto_start_var.set(not self.auto_start_var.get())
 
     def toggle_auto_reconnect(self, startup: bool = False):

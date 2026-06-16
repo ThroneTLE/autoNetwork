@@ -1,6 +1,7 @@
 import json
 import logging
 import os
+import platform
 import re
 import shutil
 import socket
@@ -49,8 +50,17 @@ def get_data_dir() -> str:
         _data_dir_cache = SCRIPT_DIR
         return _data_dir_cache
 
-    # 3. 默认: %LOCALAPPDATA%/SWUST移动校园网登录
-    _data_dir_cache = os.path.join(os.environ.get("LOCALAPPDATA", SCRIPT_DIR), APP_DATA_NAME)
+    # 3. 默认数据目录
+    if sys.platform == "win32":
+        base_dir = os.environ.get("LOCALAPPDATA", SCRIPT_DIR)
+    elif sys.platform == "darwin":
+        base_dir = os.path.join(os.path.expanduser("~"), "Library", "Application Support")
+    else:
+        base_dir = os.environ.get(
+            "XDG_DATA_HOME",
+            os.path.join(os.path.expanduser("~"), ".local", "share"),
+        )
+    _data_dir_cache = os.path.join(base_dir, APP_DATA_NAME)
     os.makedirs(_data_dir_cache, exist_ok=True)
     return _data_dir_cache
 
@@ -60,6 +70,8 @@ def set_data_dir(path: str) -> None:
     global _data_dir_cache
     _data_dir_cache = os.path.abspath(path)
     os.makedirs(_data_dir_cache, exist_ok=True)
+
+DEFAULT_BROWSER_CHANNEL = "msedge" if sys.platform == "win32" else ""
 
 DEFAULT_CONFIG = {
     "portal_url": "http://218.200.239.185:8888/portalserver/scunioncmccgxsd29.jsp?wlanuserip=&wlanacname=",
@@ -72,7 +84,7 @@ DEFAULT_CONFIG = {
     "log_file": "auto_login.log",
     "headless": True,
     "auto_reconnect": False,
-    "browser_channel": "msedge",
+    "browser_channel": DEFAULT_BROWSER_CHANNEL,
     "interface_hint": "",
     "ignore_virtual_adapters": True,
     "preferred_wlanuserip_prefixes": ["1", "2"],
@@ -280,7 +292,63 @@ def _read_ipconfig_text() -> str:
     return ""
 
 
+def _collect_linux_ip_candidates():
+    candidates = []
+    ipv4_pattern = re.compile(r"(?<!\d)(\d{1,3}(?:\.\d{1,3}){3})(?!\d)")
+
+    try:
+        result = subprocess.run(
+            ["ip", "-o", "-4", "addr", "show", "scope", "global"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="ignore",
+            check=False,
+        )
+    except OSError:
+        result = None
+
+    if result and result.stdout:
+        for line in result.stdout.splitlines():
+            parts = line.split()
+            adapter_name = parts[1] if len(parts) > 1 else "unknown"
+            for ip in ipv4_pattern.findall(line):
+                if _is_private_ipv4(ip) and not ip.startswith("169.254."):
+                    candidates.append((adapter_name, ip))
+
+    if not candidates:
+        try:
+            result = subprocess.run(
+                ["hostname", "-I"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="ignore",
+                check=False,
+            )
+        except OSError:
+            result = None
+
+        if result and result.stdout:
+            for ip in ipv4_pattern.findall(result.stdout):
+                if _is_private_ipv4(ip) and not ip.startswith("169.254."):
+                    candidates.append(("hostname", ip))
+
+    seen = set()
+    deduped = []
+    for adapter_name, ip in candidates:
+        key = (adapter_name, ip)
+        if key in seen:
+            continue
+        seen.add(key)
+        deduped.append((adapter_name, ip))
+    return deduped
+
+
 def _collect_ipconfig_candidates():
+    if platform.system().lower() != "windows":
+        return _collect_linux_ip_candidates()
+
     text = _read_ipconfig_text()
     if not text:
         return []
